@@ -1,0 +1,68 @@
+name: Build Andarium IPA
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Kernarium release tag to take prebuilts from"
+        required: true
+
+jobs:
+  build:
+    runs-on: macos-26        # needs the Xcode the project targets; use macos-15 if it builds on Xcode 16.x
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+
+      - name: Tools
+        run: brew install cmake ninja ldid
+
+      # Prebuilts from the Releases page
+      - name: Fetch kernel bundle
+        run: |
+          mkdir -p .build/kernel/artifacts /tmp/kernel
+          gh release download "${{ inputs.release_tag }}" --repo imxieyi/Kernarium \
+            --pattern 'android-6.18-*.tar.gz' --dir /tmp/kernel
+          tar -xzf /tmp/kernel/android-6.18-*.tar.gz -C .build/kernel/artifacts
+
+      - name: Fetch and install Android system release
+        run: |
+          mkdir -p /tmp/system
+          gh release download "${{ inputs.release_tag }}" --repo imxieyi/Kernarium \
+            --pattern 'lineage24-*.tar.gz' --dir /tmp/system
+          tar -xzf /tmp/system/lineage24-*.tar.gz -C /tmp/system
+          REL=$(ls -d /tmp/system/lineage24-*/ | head -1)
+          python3 android/lineage-24/tools/install-release.py --source "$REL"
+
+      - name: Build Android runtime
+        run: |
+          cmake --preset kernarium-ios-device-android
+          cmake --build --preset kernarium-ios-device-android
+
+      - name: Package frameworks
+        run: Kernarium/scripts/package-ios-frameworks.sh --runtimes android
+
+      - name: Stage system image
+        run: python3 Andarium/scripts/stage-system-image.py
+
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild -project Andarium/Andarium.xcodeproj -scheme Andarium \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products -name 'Andarium.app' -maxdepth 3 | head -1)
+          mkdir Payload && cp -R "$APP" Payload/
+          zip -qry Andarium.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Andarium-ipa
+          path: Andarium.ipa
